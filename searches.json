@@ -1,0 +1,23 @@
+{
+  "searches": [
+    {
+      "name": "Example: road bikes under $500",
+      "site": "seattle",
+      "category": "bia",
+      "query": "road bike",
+      "min_price": 50,
+      "max_price": 500,
+      "exclude_words": ["wanted", "parts"],
+      "params": { "purveyor": "owner", "hasPic": 1 },
+      "max_results": 100
+    },
+    {
+      "name": "Example: standing desk near a zip code",
+      "site": "sfbay",
+      "category": "fua",
+      "query": "standing desk",
+      "max_price": 300,
+      "params": { "postal": "94103", "search_distance": 10 }
+    }
+  ]
+}

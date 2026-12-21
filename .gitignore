@@ -1,0 +1,9 @@
+# Craigslist's site list, refreshed weekly
+.areas_cache.json
+# Scan output: postings from strangers, regenerated on every run
+results.json
+
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
