@@ -17,9 +17,12 @@ import datetime as dt
 import difflib
 import gzip
 import json
+import html
 import math
+import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,6 +77,128 @@ def http_get_json(url: str, timeout: float = 30) -> dict | list:
     except urllib.error.URLError as e:
         raise ScanError(f"Could not reach {url}: {e.reason}") from e
     return json.loads(body.decode("utf-8"))
+
+
+def http_get_text(url: str, timeout: float = 30) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html",
+                                               "Accept-Encoding": "gzip"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+    except urllib.error.HTTPError as e:
+        raise ScanError(f"HTTP {e.code} from {url}") from e
+    except urllib.error.URLError as e:
+        raise ScanError(f"Could not reach {url}: {e.reason}") from e
+    return body.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- spam checks
+#
+# Some advertisers paste hundreds of unrelated words into their descriptions so their
+# post comes up in every search (Craigslist searches the whole post by default).
+# With spam_check, a posting is marked when:
+#   - it's a "wanted"/"we buy" ad with no price, or
+#   - its title doesn't mention the search, and its description (fetched for these
+#     posts only) turns out to be a keyword list.
+# A post whose title doesn't mention the search but whose description reads normally
+# is kept: the item may simply be described there.
+
+WANTED_RE = re.compile(
+    r"\b(wanted|want to buy|wtb|iso|in search of|looking for|buying|we buy|i buy|cash for|cash paid|"
+    r"paying cash|top \$+|will pay)\b", re.I)
+STOPWORDS = frozenset(
+    "a an and are as at be but by can for from has have i if in is it its my of on or our so that the "
+    "their there these this to was we were will with you your".split())
+BODY_RE = re.compile(r'<section id="postingbody">(.*?)</section>', re.S)
+MAX_BODY_CHECKS = 20       # descriptions fetched per search, at most
+BODY_CHECK_THREADS = 3
+KEYWORD_RUN = 25           # this many short comma-separated items in a row is a keyword list
+_body_verdicts: dict[str, str | None] = {}  # post URL -> stuffing reason (None = reads normally)
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _stem(word: str) -> str:
+    for suffix in ("es", "s"):
+        if len(word) > 3 + len(suffix) and word.endswith(suffix):
+            return word[: -len(suffix)]
+    return word
+
+
+def title_mentions(title: str | None, query: str | None) -> bool:
+    """True if the title contains any search word (prefixes count: "cam" finds "camera")."""
+    terms = {_stem(w) for w in _words(query or "") if len(w) >= 2 and w not in STOPWORDS}
+    if not terms:
+        return True
+    title_words = [_stem(w) for w in _words(title or "")]
+    return any(t == w or (len(t) >= 3 and w.startswith(t)) for t in terms for w in title_words)
+
+
+def is_wanted_ad(post: dict) -> bool:
+    return not post.get("price") and bool(WANTED_RE.search(post.get("title") or ""))
+
+
+def stuffing_reason(text: str) -> str | None:
+    """Why a description looks like a keyword list, or None if it reads normally."""
+    words = _words(text)
+    if len(words) < 60:
+        return None
+    run = best = 0
+    for piece in re.split(r"[,;|\n•·/]+", text):
+        n = len(piece.split())
+        if n == 0:
+            continue
+        run = run + 1 if n <= 3 else 0
+        best = max(best, run)
+    if best >= KEYWORD_RUN:
+        return f"description is a keyword list ({best} terms in a row)"
+    stop_ratio = sum(w in STOPWORDS for w in words) / len(words)
+    if len(words) >= 150 and stop_ratio < 0.08:
+        return "description is mostly keywords"
+    return None
+
+
+def post_text(page: str) -> str:
+    m = BODY_RE.search(page)
+    if not m:
+        return ""
+    body = re.sub(r'<div class="print-information.*?</div>', " ", m.group(1), flags=re.S)
+    body = re.sub(r"<br\s*/?>", "\n", body)
+    return html.unescape(re.sub(r"<[^>]+>", " ", body)).strip()
+
+
+def body_verdict(url: str) -> str | None:
+    if url not in _body_verdicts:
+        _body_verdicts[url] = stuffing_reason(post_text(http_get_text(url)))
+        if len(_body_verdicts) > 2000:
+            _body_verdicts.pop(next(iter(_body_verdicts)))
+    return _body_verdicts[url]
+
+
+def mark_spam(items: list[dict], query: str | None) -> None:
+    """Set item["spam"] to a reason on postings that look like spam (see above)."""
+    to_fetch = []
+    for i in items:
+        if is_wanted_ad(i):
+            i["spam"] = "wanted ad with no price"
+        elif not title_mentions(i.get("title"), query) and i.get("url"):
+            to_fetch.append(i)
+    to_fetch = to_fetch[:MAX_BODY_CHECKS]
+
+    def check(item: dict) -> None:
+        try:
+            reason = body_verdict(item["url"])
+        except ScanError:
+            return  # couldn't read it: keep the post
+        if reason:
+            item["spam"] = reason
+
+    with ThreadPoolExecutor(BODY_CHECK_THREADS) as pool:
+        list(pool.map(check, to_fetch))
 
 
 # ---------------------------------------------------------------- areas (sites)
@@ -253,11 +378,22 @@ def run_search(search: dict) -> dict:
 
     decode = data.get("decode") or {}
     items = [decode_item(r, decode, area["Hostname"]) for r in data.get("items") or []]
+    # When a search has few matches, Craigslist pads the list with "results from nearby
+    # areas", outside the site or radius asked for. The first padded post is marked.
+    nearby_from = data.get("firstNearbyResultId")
+    if nearby_from and not search.get("include_nearby"):
+        cut = next((n for n, i in enumerate(items) if i["id"] == nearby_from), None)
+        if cut is not None:
+            items = items[:cut]
     point = _point(search)
     if point:
         for i in items:
             if i["latitude"] is not None and i["longitude"] is not None:
                 i["distance_miles"] = round(distance_miles(*point, i["latitude"], i["longitude"]), 1)
+        radius = search.get("radius_miles")
+        if radius is not None and not search.get("include_nearby"):
+            # Postings without a location are kept: there's no telling how far they are.
+            items = [i for i in items if i.get("distance_miles") is None or i["distance_miles"] <= float(radius)]
 
     # Optional client-side filters Craigslist's search doesn't offer directly.
     exclude = [w.lower() for w in search.get("exclude_words") or []]
@@ -268,6 +404,8 @@ def run_search(search: dict) -> dict:
     limit = search.get("max_results")
     if limit:
         items = items[: int(limit)]
+    if search.get("spam_check"):
+        mark_spam(items, search.get("query"))
 
     return {
         "name": search.get("name") or f"{area['Hostname']} {category} {params.get('query', '')}".strip(),
@@ -317,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
     adhoc.add_argument("--query", default="", help="search text")
     adhoc.add_argument("--min-price", type=int)
     adhoc.add_argument("--max-price", type=int)
+    adhoc.add_argument("--spam-check", action="store_true",
+                       help="mark likely spam (wanted ads, keyword-stuffed descriptions) in a 'spam' field")
     adhoc.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                        help=f"extra Craigslist search parameter, repeatable ({PASSTHROUGH_HINT})")
     args = p.parse_args(argv)
@@ -329,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
             "site": args.site, "category": args.category, "query": args.query,
             "latitude": args.lat, "longitude": args.lng, "radius_miles": args.radius_miles,
             "min_price": args.min_price, "max_price": args.max_price, "params": extra,
+            "spam_check": args.spam_check,
         }]
     else:
         cfg_path = Path(args.config)
