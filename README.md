@@ -37,6 +37,8 @@ for post in found["results"]:
 | `exclude_words` | drop results whose title contains any of these |
 | `require_price` | drop results with no price |
 | `max_results` | keep at most N results |
+| `spam_check` | mark likely spam with a `spam` field giving the reason (see [Spam check](#spam-check)); postings are marked, not removed |
+| `include_nearby` | keep the "results from nearby areas" Craigslist adds when a search has few matches, and postings beyond `radius_miles` (dropped by default) |
 
 To find a parameter, set the filter on craigslist.org and copy it from the address bar.
 
@@ -65,6 +67,23 @@ To find a parameter, set the filter on craigslist.org and copy it from the addre
 ```
 
 `updated` is when the post was last posted or renewed, which is the time "newest" sorts by. It is not the original post date. `distance_miles` is only there when you searched around a point and the posting has a location.
+
+## Spam check
+
+Craigslist searches the whole posting, so some advertisers paste hundreds of unrelated
+words into their descriptions to come up in every search. With `spam_check` (or
+`--spam-check`), a posting gets a `spam` field with the reason when:
+
+1. it's a "wanted" / "we buy" / "cash paid" ad with no price, or
+2. its title doesn't contain any search word ("cam" also finds "camera"), **and** its
+   description is a keyword list: 25 or more short comma-separated terms in a row, or
+   150+ words of which under 8% are common words like "the" and "and".
+
+Descriptions are downloaded only for postings whose titles miss the search (at most 20
+per search, 3 at a time), and remembered for the rest of the run. A posting whose title
+misses but whose description reads normally is kept, and so is one whose page can't be
+read. Calibrated on real posts: stuffed descriptions had 2,300+ words with 1–2% common
+words; ordinary ones had runs of 9 terms at most and 4–39% common words.
 
 ## Tests
 

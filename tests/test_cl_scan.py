@@ -93,6 +93,96 @@ class Scan(unittest.TestCase):
             out = cl_scan.run_search({"site": "denver", "exclude_words": ["ssd"]})
             self.assertEqual([r["title"] for r in out["results"]], ["Free example"])
 
+    def test_nearby_padding_is_dropped(self):
+        far = [ROW[0] + 50, 3600, 7, 99, "1:1~36.50~-79.50", "0lM0CI", [13, "KEY125"], "Far away post"]
+        reply = answer([ROW, ROW_NO_PHOTO, far])
+        reply["data"]["firstNearbyResultId"] = DECODE["minPostingId"] + far[0]
+        with mock.patch.object(cl_scan, "http_get_json", lambda url, timeout=30: reply):
+            out = cl_scan.run_search({"site": "denver", "query": "ssd"})
+            self.assertEqual([r["title"] for r in out["results"]], ["Example 1TB SSD", "Free example"])
+            out = cl_scan.run_search({"site": "denver", "query": "ssd", "include_nearby": True})
+            self.assertEqual(len(out["results"]), 3)
+
+    def test_radius_is_enforced(self):
+        far = [ROW[0] + 50, 3600, 7, 99, "1:1~36.50~-79.50", "0lM0CI", [13, "KEY125"], "Far away post"]
+        with mock.patch.object(cl_scan, "http_get_json", lambda url, timeout=30: answer([ROW, ROW_NO_PHOTO, far])):
+            out = cl_scan.run_search({"latitude": 39.74, "longitude": -104.99, "radius_miles": 10})
+        # The 70-mile post goes; the one without a location stays.
+        self.assertEqual([r["title"] for r in out["results"]], ["Example 1TB SSD", "Free example"])
+
+    def test_title_mentions(self):
+        self.assertTrue(cl_scan.title_mentions("Ring Indoor Cam (1st Gen)", "pet cam"))
+        self.assertTrue(cl_scan.title_mentions("Nikon camera body", "cam"))       # prefix
+        self.assertTrue(cl_scan.title_mentions("Two dressers", "dresser"))         # plural
+        self.assertFalse(cl_scan.title_mentions("Wanted OLD Motorcycles CALL", "pet cam"))
+        self.assertTrue(cl_scan.title_mentions("anything", "the"))                 # nothing to match
+
+    def test_wanted_ad(self):
+        self.assertTrue(cl_scan.is_wanted_ad({"title": "WANTED old motorcycles", "price": None}))
+        self.assertTrue(cl_scan.is_wanted_ad({"title": "We buy cameras, CASH PAID", "price": None}))
+        self.assertFalse(cl_scan.is_wanted_ad({"title": "Wanted: gone, selling my bike", "price": 50}))
+        self.assertFalse(cl_scan.is_wanted_ad({"title": "Free couch", "price": None}))
+
+    def test_stuffing_reason(self):
+        normal = ("Selling my Trek road bike. It has new tires and was tuned up last month. "
+                  "Shifts well, a few scratches on the frame. Size 56 cm, fits riders 5'9 to 6'1. ") * 3
+        self.assertIsNone(cl_scan.stuffing_reason(normal))
+        self.assertIsNone(cl_scan.stuffing_reason("Specs: 1TB, NVMe, PCIe 4, M.2, 7000 MB/s"))  # short list
+        commas = "Call now. " + ", ".join(f"word{n}" for n in range(80))
+        self.assertIn("keyword list", cl_scan.stuffing_reason(commas))
+        spaces = " ".join(f"brand{n} model{n}" for n in range(100))
+        self.assertEqual(cl_scan.stuffing_reason(spaces), "description is mostly keywords")
+
+    def test_post_text(self):
+        page = ('<html><section id="postingbody"><div class="print-information print-qrcode-container">'
+                '<p class="print-qrcode-label">QR Code Link to This Post</p></div>Great &amp; cheap<br>bike'
+                '</section></html>')
+        self.assertEqual(cl_scan.post_text(page).split(), ["Great", "&", "cheap", "bike"])
+
+    def test_spam_check(self):
+        stuffed = '<section id="postingbody">' + ", ".join(f"kw{n}" for n in range(100)) + "</section>"
+        normal = '<section id="postingbody">' + ("A cam that watches the pets while you are out. " * 10) + "</section>"
+        pages = {"https://www.craigslist.org/view/d/stuffed/S1": stuffed,
+                 "https://www.craigslist.org/view/d/normal/N1": normal}
+        fetched = []
+
+        def fetch(url, timeout=30):
+            fetched.append(url)
+            return pages[url]
+
+        def row(n, price, slug, key, title):
+            return [n, 3600, 7, price, "1:1~39.74~-105.02", "0lM0CI", [13, key], [6, slug], title]
+
+        rows = [row(1, 40, "ring", "R1", "Ring Indoor Cam"),                  # title matches: no fetch
+                row(2, -1, "wanted", "W1", "WANTED old motorcycles CASH"),    # wanted, no price
+                row(3, 10, "stuffed", "S1", "Old motorcycle parts"),         # stuffed description
+                row(4, 25, "normal", "N1", "Wyze v3 indoor camera")]
+        rows[3][-1] = "Wyze v3 indoor gadget"                                 # title misses, body normal
+        cl_scan._body_verdicts.clear()
+        with mock.patch.object(cl_scan, "http_get_json", lambda url, timeout=30: answer(rows)), \
+             mock.patch.object(cl_scan, "http_get_text", fetch):
+            out = cl_scan.run_search({"site": "denver", "query": "pet cam", "spam_check": True})
+            plain = cl_scan.run_search({"site": "denver", "query": "pet cam"})
+        spam = {r["title"]: r.get("spam") for r in out["results"]}
+        self.assertIsNone(spam["Ring Indoor Cam"])
+        self.assertEqual(spam["WANTED old motorcycles CASH"], "wanted ad with no price")
+        self.assertIn("keyword list", spam["Old motorcycle parts"])
+        self.assertIsNone(spam["Wyze v3 indoor gadget"])
+        self.assertEqual(sorted(fetched), sorted(pages))  # only the two whose titles missed
+        self.assertFalse(any("spam" in r for r in plain["results"]))
+
+    def test_spam_check_keeps_posts_it_cannot_read(self):
+        rows = [[1, 3600, 7, 10, "", "0lM0CI", [13, "X1"], [6, "x"], "Unrelated title"]]
+
+        def fail(url, timeout=30):
+            raise cl_scan.ScanError("HTTP 403")
+
+        cl_scan._body_verdicts.clear()
+        with mock.patch.object(cl_scan, "http_get_json", lambda url, timeout=30: answer(rows)), \
+             mock.patch.object(cl_scan, "http_get_text", fail):
+            out = cl_scan.run_search({"site": "denver", "query": "pet cam", "spam_check": True})
+        self.assertNotIn("spam", out["results"][0])
+
     def test_unknown_site(self):
         with self.assertRaisesRegex(cl_scan.ScanError, "Did you mean: denver"):
             cl_scan.resolve_area("denve")
