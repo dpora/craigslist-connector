@@ -99,3 +99,7 @@ A search that fails records an `error` and the run exits with code 1. The other 
 
 - The API is undocumented and Craigslist can change it at any time. The decoding lives in `decode_item()`.
 - Craigslist's terms restrict automated access. Keep runs infrequent and personal. The script waits 2 seconds between searches (`--delay`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
